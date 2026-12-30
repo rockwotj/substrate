@@ -15,8 +15,10 @@
 package objectstoreplugin
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
@@ -169,6 +172,87 @@ func TestTransferRetriesTheManifestFromItsStart(t *testing.T) {
 	}
 	if want := "payload " + manifestFile; string(got) != want {
 		t.Fatalf("stored manifest = %q, want %q: the retry sent what was left of the file", got, want)
+	}
+}
+
+// refusedMidDownload answers a download with the first half of body, then the
+// 403 of a credential that expired while the object was being read.
+type refusedMidDownload struct {
+	*memObjects
+	body []byte
+}
+
+func (r *refusedMidDownload) GetObject(context.Context, string, string) (io.ReadCloser, error) {
+	refusal := iotest.ErrReader(&googleapi.Error{Code: http.StatusForbidden, Message: "forbidden"})
+	return io.NopCloser(io.MultiReader(bytes.NewReader(r.body[:len(r.body)/2]), refusal)), nil
+}
+
+func TestFetchRetryDiscardsAPartialDownload(t *testing.T) {
+	const name, size = "memory.img", 4 << 20
+	root := t.TempDir()
+	path := filepath.Join(root, name)
+	backend := newMemObjects()
+	// upload stores a sparse snapshot file holding only data, at offset off.
+	upload := func(data []byte, off int64) []byte {
+		t.Helper()
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := f.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(data, off); err != nil {
+			t.Fatal(err)
+		}
+		p := newCredsPlugin(t, &fakeCredentials{backend: backend}, root)
+		if _, err := p.UploadSnapshot(t.Context(), &objectstore.UploadSnapshotRequest{
+			SnapshotUri: testURI, LocalPath: root, Files: []string{name},
+		}); err != nil {
+			t.Fatalf("UploadSnapshot: %v", err)
+		}
+		stored, err := io.ReadAll(mustGet(t, backend, testBucket, testPrefix+"/"+name+".zstd"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+
+	// The refused attempt writes where the snapshot has a hole. A restore skips
+	// holes, so those bytes survive unless the retry truncates the file.
+	random := make([]byte, size/2)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(random)
+	partial := upload(random, 0)
+	upload([]byte("tail"), size-4)
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := newCredsPlugin(t, &fakeCredentials{backend: backend}, root)
+	var refused []byte
+	p.creds = credentialsFunc(func(_ context.Context, _ string, force bool) (objectstorage.ObjectStorage, error) {
+		if !force {
+			return &refusedMidDownload{memObjects: backend, body: partial}, nil
+		}
+		refused, err = os.ReadFile(path)
+		return backend, err
+	})
+	if _, err := p.FetchSnapshot(t.Context(), &objectstore.FetchSnapshotRequest{
+		SnapshotUri: testURI, ActorJwt: "jwt", WritePath: root, Files: []string{name},
+	}); err != nil {
+		t.Fatalf("FetchSnapshot refused partway: %v", err)
+	}
+	if !bytes.HasPrefix(refused, random[:4096]) {
+		t.Fatal("the refused attempt wrote no data, so the retry had nothing to discard")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Error("restored file differs from the snapshot: the retry kept bytes from the refused attempt")
 	}
 }
 

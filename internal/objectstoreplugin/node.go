@@ -116,10 +116,17 @@ func (p *NodePlugin) FetchSnapshot(ctx context.Context, req *objectstore.FetchSn
 			if err != nil {
 				return fmt.Errorf("while opening %s in restore directory: %w", fileName, err)
 			}
+			// OpenFile already truncates, so only a retry needs to truncate again.
+			// On some filesystems the extra truncate makes Close start writing the
+			// file to disk.
+			retry := false
 			fetchErr := tr.do(gCtx, func(client objectstorage.ObjectStorage, _ *objectstorage.Uploader) error {
-				if err := truncate(local); err != nil {
-					return err
+				if retry {
+					if err := truncate(local); err != nil {
+						return err
+					}
 				}
+				retry = true
 				return objectstorage.FetchFileFromGCSWithZstd(gCtx, client, objectURI, local)
 			})
 			closeErr := local.Close()
